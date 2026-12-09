@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 from subtitle_core import APPROXIMATE_RELEASE, DOWNLOADED, EXISTING, FAILED, NOT_REVIEWED, NO, UNKNOWN, YES, Record
 from subtitle_core import inspect_folder, search_and_download
 from subtitle_credentials import CredentialStore
+from subtitle_recycle import find_subtitles, recycle_subtitles
 from subtitle_providers import SubDL, Subf2m, SubSource
 from subtitle_report import export_report
 
@@ -181,6 +182,8 @@ class SubtitleApp:
         self.scan_button.pack(side="right")
         self.download_button = ttk.Button(controls, text="دریافت زیرنویس", command=self.download, state="disabled")
         self.download_button.pack(side="right", padx=8)
+        self.recycle_button = ttk.Button(controls, text="حذف زیرنویس‌ها", command=self.preview_recycle, state="disabled")
+        self.recycle_button.pack(side="right", padx=(0, 8))
         self.stop_button = ttk.Button(controls, text="توقف", command=self.cancel, state="disabled")
         self.stop_button.pack(side="right")
         self.export_button = ttk.Button(controls, text="خروجی اکسل", command=self.export, state="disabled")
@@ -264,6 +267,7 @@ class SubtitleApp:
         self.export_button.configure(state="normal" if ready else "disabled")
         self.download_button.configure(state="normal" if ready and self.scan_complete and self.records else "disabled")
         self.download_report_button.configure(state="normal" if ready and self.report_ready else "disabled")
+        self.recycle_button.configure(state="normal" if not self.busy and current is not None else "disabled")
 
     def set_busy(self, busy: bool):
         self.busy = busy
@@ -273,15 +277,21 @@ class SubtitleApp:
         self.stop_button.configure(state="normal" if busy else "disabled")
         self.recheck_actions()
 
+    def require_folder(self) -> Path | None:
+        try:
+            root = self.selected_root()
+            if root is not None and root.is_dir():
+                return root
+        except (OSError, RuntimeError, ValueError):
+            pass
+        messagebox.showwarning("انتخاب پوشه", "یک پوشهٔ معتبر را انتخاب کن.", parent=self.window)
+        return None
+
     def scan(self):
         if self.busy:
             return
-        try:
-            root = self.selected_root()
-            if root is None or not root.is_dir():
-                raise ValueError
-        except (OSError, RuntimeError, ValueError):
-            messagebox.showwarning("انتخاب پوشه", "یک پوشهٔ معتبر را انتخاب کن.", parent=self.window)
+        root = self.require_folder()
+        if root is None:
             return
         self.close_download_report()
         self.report_ready = False
@@ -297,6 +307,85 @@ class SubtitleApp:
         self.scan_complete = False
         self.begin_operation(root, "در حال پیدا کردن ویدئوها در پوشه و زیرپوشه‌ها")
         threading.Thread(target=self.run_job, args=("scan", root), daemon=True).start()
+
+    def preview_recycle(self):
+        if self.busy:
+            return
+        root = self.require_folder()
+        if root is None:
+            return
+        self.begin_operation(root, "در حال پیدا کردن فایل‌های زیرنویس")
+        threading.Thread(target=self.run_recycle, args=(root,), daemon=True).start()
+
+    def run_recycle(self, root: Path, files: dict[Path, os.stat_result] | None = None):
+        if files is None:
+            try:
+                found = find_subtitles(root, self.stop, lambda *event: self.events.put(event))
+                self.events.put(("recycle_preview", root, found, ""))
+            except OSError as error:
+                self.events.put(("recycle_preview", root, {}, str(error)))
+        else:
+            recycled, failed = recycle_subtitles(root, files, self.stop, lambda *event: self.events.put(event))
+            self.events.put(("recycle_done", root, len(files), recycled, failed))
+
+    def confirm_recycle(self, root: Path, files: dict[Path, os.stat_result], error: str):
+        if error:
+            self.append_log(error)
+            self.finish_recycle(root, error)
+            return
+        if self.stop.is_set():
+            self.finish_recycle(root, "بررسی فایل‌های زیرنویس متوقف شد")
+            return
+        if not files:
+            self.finish_recycle(root, "فایل زیرنویسی در پوشه و زیرپوشه‌ها پیدا نشد")
+            return
+        examples = "\n".join(str(path.relative_to(root)) for path in list(files)[:5])
+        confirmed = messagebox.askyesno(
+            "حذف زیرنویس‌ها",
+            f"{len(files):,} فایل زیرنویس از این پوشه و زیرپوشه‌های آن به سطل بازیافت ویندوز منتقل شوند؟\n\n"
+            f"{root}\n\n{examples}",
+            parent=self.window, icon="warning", default=messagebox.NO,
+        )
+        if not confirmed or self.stop.is_set():
+            self.finish_recycle(root, "حذف زیرنویس‌ها لغو شد")
+            return
+        threading.Thread(target=self.run_recycle, args=(root, files), daemon=True).start()
+
+    def recycle_done(self, root: Path, total: int, recycled: set[Path], failed: int):
+        if recycled and root == self.scanned_root:
+            changed = False
+            for record in self.records.values():
+                remaining = [(path, lang) for path, lang in record.external if path not in recycled]
+                if len(remaining) == len(record.external):
+                    continue
+                changed = True
+                record.external = remaining
+                if record.downloaded in recycled:
+                    record.downloaded = None
+                    record.source = ""
+                    record.approximate_release = False
+                    record.result = ""
+                    record.download_reason = ""
+                    record.sites.clear()
+                elif record.result == EXISTING and not record.has_persian:
+                    record.result = ""
+                    record.download_reason = ""
+                    record.sites.clear()
+                self.record_event(record)
+            if changed:
+                self.close_download_report()
+                self.report_ready = any(record.result for record in self.records.values())
+        skipped = total - len(recycled) - failed
+        summary = f"منتقل به سطل بازیافت   {len(recycled):,}    خطا   {failed:,}    انجام‌نشده   {skipped:,}"
+        self.append_log(summary)
+        self.finish_recycle(root, summary, completed=not skipped and not failed)
+
+    def finish_recycle(self, root: Path, phase: str, *, completed: bool = False):
+        self.progress.stop()
+        self.progress.configure(mode="determinate", maximum=1, value=int(completed))
+        self.set_busy(False)
+        self.phase.configure(text=phase)
+        self.current.configure(text=str(root))
 
     def download(self):
         if self.download_button.instate(["disabled"]) or self.scanned_root is None:
@@ -400,6 +489,19 @@ class SubtitleApp:
                 if not self.stop.is_set():
                     self.phase.configure(text=f"جست‌وجوی پوشه‌ها   {folders:,} پوشه و {count:,} ویدئو")
                 self.current.configure(text=folder)
+            elif kind == "discover_subtitles":
+                folders, count, folder = data
+                if not self.stop.is_set():
+                    self.phase.configure(text=f"جست‌وجوی زیرنویس‌ها   {folders:,} پوشه و {count:,} فایل")
+                self.current.configure(text=folder)
+            elif kind == "recycle_preview":
+                self.progress.stop()
+                self.confirm_recycle(*data)
+            elif kind == "recycle":
+                index, total, filename = data
+                self.set_progress(index, total, "انتقال زیرنویس‌ها به سطل بازیافت", filename)
+            elif kind == "recycle_done":
+                self.recycle_done(*data)
             elif kind == "inspect":
                 index, total, filename = data
                 self.set_progress(index, total, "بررسی زیرنویس‌های موجود", filename)

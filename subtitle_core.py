@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import unicodedata
@@ -13,7 +14,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from threading import Event
-from typing import Callable, Protocol
+from typing import Callable, Iterator, Protocol
 
 
 VIDEO_TYPES = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".webm", ".mpg", ".mpeg", ".ts", ".m2ts", ".flv"}
@@ -210,21 +211,35 @@ class Record:
         return NO
 
 
-def walk_media(root: Path, stop: Event, progress: Callable) -> list[tuple[Path, list[Path]]]:
-    found = []
-    folder_count = 0
-
+def walk_folders(root: Path, stop: Event, progress: Callable) -> Iterator[tuple[Path, list[Path]]]:
     def failed(error: OSError) -> None:
         progress("log", f"خطای خواندن پوشه   {error}")
 
     for folder, directories, filenames in os.walk(root, onerror=failed):
         if stop.is_set():
-            break
+            return
         parent = Path(folder)
-        directories[:] = sorted(name for name in directories if not (parent / name).is_symlink()
-                                and not getattr(parent / name, "is_junction", lambda: False)())
-        folder_count += 1
-        paths = [parent / name for name in sorted(filenames, key=str.casefold)]
+        children = []
+        for name in sorted(directories):
+            path = parent / name
+            try:
+                if name.casefold() != "$recycle.bin" and not is_link(path.lstat()):
+                    children.append(name)
+            except OSError as error:
+                failed(error)
+        directories[:] = children
+        yield parent, [parent / name for name in sorted(filenames, key=str.casefold)]
+
+
+def is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def walk_media(root: Path, stop: Event, progress: Callable) -> list[tuple[Path, list[Path]]]:
+    found = []
+    for folder_count, (parent, paths) in enumerate(walk_folders(root, stop, progress), 1):
         sidecars = [path for path in paths if path.suffix.lower() in SUBTITLE_TYPES]
         found.extend((path, sidecars) for path in paths if path.suffix.lower() in VIDEO_TYPES)
         progress("discover", folder_count, len(found), str(parent))
